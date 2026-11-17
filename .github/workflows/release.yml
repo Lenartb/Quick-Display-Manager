@@ -26,7 +26,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -161,6 +161,8 @@ jobs:
     name: Publish release
     needs: [meta, windows, linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -185,6 +187,7 @@ jobs:
             echo "| File | Size |"
             echo "|---|---|"
             for file in *.zip *.tar.gz; do
+              [ -e "$file" ] || continue
               printf '| `%s` | %s |\n' "$file" "$(du -h "$file" | cut -f1)"
             done
           } >> "$GITHUB_STEP_SUMMARY"

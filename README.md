@@ -73,6 +73,10 @@ cd quick-display-manager
 cargo build --release
 ```
 
+Prebuilt binaries are attached to **Releases**: a portable Windows zip (static CRT, no
+installer, no admin rights) and a Linux tarball, together with `SHA256SUMS`. The release
+workflow is run manually from the Actions tab.
+
 The binary is `target/release/quick-display-manager` (`quick-display-manager.exe` on Windows);
 a release build is roughly 600 KB.
 

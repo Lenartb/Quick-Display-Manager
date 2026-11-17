@@ -452,6 +452,11 @@ The tests cover:
 CI runs formatting, clippy with `-D warnings`, tests and a release build on
 `windows-latest` and `ubuntu-latest`.
 
+The `Release` workflow (`.github/workflows/release.yml`) is started manually. It reads the
+version from `Cargo.toml`, runs the tests, builds a static-CRT Windows executable and a
+Linux tarball, writes `SHA256SUMS`, and creates or updates a GitHub release (tag defaults to
+`v<version>`; draft/prerelease and a custom tag are optional inputs).
+
 ## Verification
 
 Developed and exercised on Windows 11 with three monitors:
@@ -568,10 +573,11 @@ of truth; this appendix is a complete snapshot for reading and archiving.
 | `src/shell/windows.rs` | 732 |
 | `src/shell/linux.rs` | 618 |
 | `.github/workflows/ci.yml` | 40 |
+| `.github/workflows/release.yml` | 238 |
 | `.gitignore` | 1 |
 | `LICENSE` | 21 |
 
-Total: **6367 lines** across 25 files.
+Total: **6605 lines** across 26 files.
 
 <details>
 <summary><code>Cargo.toml</code> &mdash; 47 lines</summary>
@@ -7098,6 +7104,252 @@ jobs:
 
       - name: Build
         run: cargo build --release
+```
+
+</details>
+
+<details>
+<summary><code>.github/workflows/release.yml</code> &mdash; 238 lines</summary>
+
+```yaml
+# Builds portable Windows and Linux binaries and publishes them as a GitHub release.
+#
+# Run it manually: Actions -> Release -> Run workflow.
+# The tag defaults to v<version from Cargo.toml>; leave the input empty for that.
+# Re-running with the same tag updates the release and replaces the assets.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty = v<Cargo.toml version>)"
+        required: false
+        type: string
+        default: ""
+      draft:
+        description: "Create the release as a draft"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version and tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "::error::could not read the version from Cargo.toml"
+            exit 1
+          fi
+
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag="v${version}"
+          fi
+          if [ "$tag" != "v${version}" ]; then
+            echo "::warning::tag '$tag' does not match the Cargo.toml version 'v${version}'"
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Building version ${version} as ${tag}"
+
+  windows:
+    name: Windows x86_64
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # Self-contained executable: no Visual C++ redistributable needed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --all-targets --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Smoke test
+        run: .\target\release\quick-display-manager.exe --version
+
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/quick-display-manager.exe" "dist/"
+          Copy-Item "LICENSE" "dist/"
+          Copy-Item "README.md" "dist/"
+
+          $zip = "quick-display-manager-${env:VERSION}-windows-x86_64.zip"
+          Compress-Archive -Path "dist/*" -DestinationPath $zip -Force
+          Write-Output "Packaged $zip ($((Get-Item $zip).Length) bytes)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: quick-display-manager-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64
+    needs: meta
+    # 22.04 keeps the glibc requirement low; move to ubuntu-latest when it retires.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --all-targets --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Smoke test
+        run: ./target/release/quick-display-manager --version
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/quick-display-manager dist/
+          cp LICENSE README.md dist/
+          tar -czf "quick-display-manager-${VERSION}-linux-x86_64.tar.gz" \
+            -C dist quick-display-manager LICENSE README.md
+          ls -lh quick-display-manager-${VERSION}-linux-x86_64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: quick-display-manager-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [meta, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Job summary
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release ${{ needs.meta.outputs.tag }}"
+            echo
+            echo "| File | Size |"
+            echo "|---|---|"
+            for file in *.zip *.tar.gz; do
+              [ -e "$file" ] || continue
+              printf '| `%s` | %s |\n' "$file" "$(du -h "$file" | cut -f1)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Quick Display Manager ${{ needs.meta.outputs.version }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          body: |
+            Portable builds of Quick Display Manager **${{ needs.meta.outputs.version }}**.
+
+            ### Windows
+
+            1. Download `quick-display-manager-${{ needs.meta.outputs.version }}-windows-x86_64.zip`.
+            2. Extract it and run `quick-display-manager.exe`.
+               No installer, no admin rights; it detaches from the console and lives in the tray.
+
+            The executable is not code-signed, so Windows SmartScreen may show a warning.
+
+            ### Linux
+
+            ```bash
+            tar -xzf quick-display-manager-${{ needs.meta.outputs.version }}-linux-x86_64.tar.gz
+            ./quick-display-manager
+            ```
+
+            Requires `xrandr` (X11), `wlr-randr` (wlroots Wayland) or `kscreen-doctor`
+            (KDE Plasma). Global hotkeys are not available under Wayland; the tray menu works.
+
+            ### Checksums
+
+            Download `SHA256SUMS` next to the archives and verify:
+
+            ```bash
+            sha256sum -c SHA256SUMS
+            ```
+
+            See the repository's `README.md` for hotkeys and configuration, and `PROJECT.md`
+            for the full documentation.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 </details>
